@@ -20,6 +20,7 @@ API عام:
 from __future__ import annotations
 
 import os
+import threading
 
 from backend.sandbox import docker_runner, subprocess_runner
 from backend.sandbox.base import (
@@ -38,6 +39,35 @@ def _choose_backend() -> str:
         return "subprocess"
     # "auto" وأي قيمة غير معروفة: نفضّل العزل الحقيقي متى توفّر
     return "docker" if docker_runner.is_available() else "subprocess"
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+#: كم حاوية تعمل في وقت واحد. بلا حدّ كان تشغيل 10 نماذج × تزامن 5 يُطلق 50
+#: حاوية معاً على جهاز المستخدم، فتنتهي مسائل صحيحة بالمهلة لأن الجهاز مزدحم.
+#: يُقرأ عند الاستيراد؛ ``set_max_parallel`` للاختبارات.
+_docker_slots = threading.BoundedSemaphore(_env_int("SANDBOX_MAX_PARALLEL", os.cpu_count() or 4))
+
+
+def set_max_parallel(n: int) -> None:
+    global _docker_slots
+    _docker_slots = threading.BoundedSemaphore(max(1, n))
+
+
+def resolve_backend() -> str:
+    """الـ backend الذي يجب أن يُثبَّت لتشغيل كامل.
+
+    يُستدعى **مرّة واحدة** في بداية التشغيل ويُمرَّر لكل مسألة. كان الاختيار
+    يُعاد لكل مسألة، ففشلُ فحص Docker في منتصف التشغيل (ضغط، أو توقّف Docker
+    Desktop) يحوّل بقيّة المسائل بصمت إلى subprocess بلا عزل — رغم أن
+    المستخدم لم يوافق على ذلك.
+    """
+    return _choose_backend()
 
 
 def current_backend_name() -> str:
@@ -76,12 +106,22 @@ def run_python_code(
     test_code: str = "",
     timeout: int = 5,
     enforce_safety: bool = True,
+    backend: str | None = None,
 ) -> SandboxResult:
-    """تشغيل كود بايثون داخل الـ sandbox المختار."""
-    backend = _choose_backend()
-    if backend == "docker":
-        return docker_runner.run(code, test_code, timeout, enforce_safety)
-    return subprocess_runner.run(code, test_code, timeout, enforce_safety)
+    """تشغيل كود بايثون داخل الـ sandbox.
+
+    ``backend``: الـ backend المثبَّت للتشغيل (من ``resolve_backend``). يُستخدم
+    حرفياً بلا رجوع: لو كان ``docker`` وتعطّل Docker تعود النتيجة بـ
+    ``infra_error`` بدل أن يُنفَّذ الكود بلا عزل. ``None`` يختار الآن (للاستدعاء
+    المنفرد خارج تشغيل كامل).
+    """
+    chosen = backend or _choose_backend()
+    if chosen == "docker":
+        with _docker_slots:
+            return docker_runner.run(code, test_code, timeout, enforce_safety)
+    if chosen == "subprocess":
+        return subprocess_runner.run(code, test_code, timeout, enforce_safety)
+    raise ValueError(f"sandbox backend غير معروف: {chosen}")
 
 
 __all__ = [
@@ -93,5 +133,7 @@ __all__ = [
     "current_backend_name",
     "extract_python_code",
     "is_code_safe",
+    "resolve_backend",
     "run_python_code",
+    "set_max_parallel",
 ]
