@@ -2,11 +2,13 @@
    كانت loadBenchmarks/loadProviders بلا try/catch، فسقوط الخادم يترك
    الصفحة فارغة بلا أي رسالة. */
 
+import { readSecret } from './state.js';
+
 const BASE = ''; // same origin
 
 /** رمز الوصول الاختياري — يُستخدم فقط لو ضبط المشغّل API_TOKEN. */
 function authHeaders() {
-  const token = localStorage.getItem('api_token');
+  const token = readSecret('api_token');
   return token ? { 'X-API-Token': token } : {};
 }
 

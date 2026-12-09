@@ -2,7 +2,9 @@
 
 import { api, ApiError } from './api.js';
 import { h, replaceChildren, showToast } from './dom.js';
-import { PROVIDER_KEYS, getKey, ollamaUrl, state } from './state.js';
+import {
+  PROVIDER_KEYS, getKey, ollamaUrl, readSecret, rememberSecrets, state, writeSecret,
+} from './state.js';
 
 /* ============ البنشماركات ============ */
 
@@ -255,29 +257,30 @@ export function clampProblems() {
 
 export function loadKeys() {
   for (const p of PROVIDER_KEYS) {
-    const v = localStorage.getItem('key_' + p);
+    const v = readSecret('key_' + p);
     if (v) document.getElementById('key-' + p).value = v;
   }
   const url = localStorage.getItem('ollama_url');
   if (url) document.getElementById('key-ollama-url').value = url;
-  const token = localStorage.getItem('api_token');
+  const token = readSecret('api_token');
   if (token) document.getElementById('key-api-token').value = token;
+  document.getElementById('remember-keys').checked = rememberSecrets();
   const safety = localStorage.getItem('enforce_safety');
   if (safety !== null) document.getElementById('enforce-safety').checked = safety === 'true';
 }
 
 export function saveKeys() {
+  const remember = document.getElementById('remember-keys').checked;
+  localStorage.setItem('remember_keys', String(remember));
   for (const p of PROVIDER_KEYS) {
-    const v = document.getElementById('key-' + p).value.trim();
-    if (v) localStorage.setItem('key_' + p, v);
-    else localStorage.removeItem('key_' + p);
+    writeSecret('key_' + p, document.getElementById('key-' + p).value.trim(), remember);
   }
   localStorage.setItem('ollama_url', ollamaUrl());
-  const token = document.getElementById('key-api-token').value.trim();
-  if (token) localStorage.setItem('api_token', token);
-  else localStorage.removeItem('api_token');
+  writeSecret('api_token', document.getElementById('key-api-token').value.trim(), remember);
   localStorage.setItem('enforce_safety', document.getElementById('enforce-safety').checked);
-  showToast('تم الحفظ محلياً في هذا المتصفح');
+  showToast(remember
+    ? 'تم الحفظ في هذا المتصفح (يبقى بعد إغلاقه)'
+    : 'تم الحفظ لهذه الجلسة فقط — يُمحى بإغلاق التبويب');
   loadOllamaModels().then(renderModels);
 }
 

@@ -11,8 +11,26 @@ const DOT_META = {
   correct: { glyph: '✓', label: 'صحيح' },
   wrong:   { glyph: '✗', label: 'خطأ' },
   error:   { glyph: '!', label: 'خطأ تشغيل' },
+  infra:   { glyph: '⚙', label: 'عطل في بيئة التنفيذ' },
   cache:   { glyph: '⟲', label: 'من الـ cache' },
 };
+
+/* بادئة يضعها الخادم في عمود error لأعطال الـ sandbox (backend/benchmarks/humaneval.py
+   → INFRA_ERROR_PREFIX). عطل الجهاز ليس ضعفاً في النموذج، فيُعرض بشارة مختلفة. */
+export const INFRA_ERROR_PREFIX = '[sandbox] ';
+
+export function isInfraError(error) {
+  return typeof error === 'string' && error.startsWith(INFRA_ERROR_PREFIX);
+}
+
+/** حالة صفّ نتيجة واحدة للعرض: الفئة (لون الشارة) والنصّ. */
+export function resultStatus(row) {
+  if (isInfraError(row.error)) return { badge: 'warn', label: 'عطل بيئة التنفيذ' };
+  if (row.error) return { badge: 'error', label: 'خطأ تشغيل' };
+  return row.correct
+    ? { badge: 'success', label: 'صحيح' }
+    : { badge: 'error', label: 'خطأ' };
+}
 
 /* ============ النتائج اللحظية (رسم تزايدي) ============ */
 
@@ -88,7 +106,8 @@ export function appendLiveResult(payload) {
   if (!m) return;
 
   let kind;
-  if (payload.error) kind = 'error';
+  if (isInfraError(payload.error)) kind = 'infra';
+  else if (payload.error) kind = 'error';
   else if (payload.cache_hit) kind = 'cache';
   else kind = payload.correct ? 'correct' : 'wrong';
 
@@ -172,12 +191,11 @@ export async function showProblemDetail(problemId, provider, model) {
       h('p', { class: 'muted' }, 'لا توجد بيانات بعد — الـ run قد يكون قيد التشغيل.'),
     );
   } else {
-    const status = detail.error ? 'error' : (detail.correct ? 'success' : 'error');
-    const statusText = detail.error ? 'خطأ تشغيل' : (detail.correct ? 'صحيح' : 'خطأ');
+    const st = resultStatus(detail);
     replaceChildren(body,
       h('div', { class: 'detail-header' },
         h('span', {}, `${detail.provider}/${detail.model}`),
-        h('span', { class: `badge ${status}` }, statusText),
+        h('span', { class: `badge ${st.badge}` }, st.label),
       ),
       detail.error && h('div', { class: 'detail-error' }, `سبب الفشل: ${detail.error}`),
       h('div', { class: 'muted small' }, detail.judgment || ''),
@@ -488,12 +506,11 @@ export async function showAllDetails() {
     return;
   }
   const items = rows.map(d => {
-    const status = d.error ? 'error' : (d.correct ? 'success' : 'error');
-    const statusText = d.error ? 'خطأ تشغيل' : (d.correct ? 'صحيح' : 'خطأ');
+    const st = resultStatus(d);
     return h('div', { class: 'detail-result' },
       h('div', { class: 'detail-header' },
         h('span', {}, `${d.provider}/${d.model} · ${d.problem_id}`),
-        h('span', { class: `badge ${status}` }, statusText),
+        h('span', { class: `badge ${st.badge}` }, st.label),
       ),
       d.error && h('div', { class: 'detail-error' }, d.error),
       h('div', { class: 'muted small' }, d.judgment || ''),
@@ -528,12 +545,13 @@ export async function showDiffView() {
   const sections = Object.entries(byProblem).map(([pid, results]) => {
     const allSame = new Set(results.map(r => r.correct)).size === 1;
     const cells = results.map(r => {
-      const status = r.error ? 'error' : (r.correct ? 'success' : 'error');
-      return h('div', { class: `diff-cell diff-${status}` },
+      const st = resultStatus(r);
+      // فئة الخلية تبقى ثنائية (نجاح/فشل) كما في الـ CSS؛ الشارة تحمل التمييز
+      const cell = st.badge === 'success' ? 'success' : 'error';
+      return h('div', { class: `diff-cell diff-${cell}` },
         h('div', { class: 'diff-cell-header' },
           h('span', { class: 'muted small' }, `${r.provider}/${r.model}`),
-          h('span', { class: `badge ${status}` },
-            r.error ? 'خطأ تشغيل' : (r.correct ? 'صحيح' : 'خطأ')),
+          h('span', { class: `badge ${st.badge}` }, st.label),
         ),
         h('div', { class: 'diff-response' }, (r.response_text || '').slice(0, 800)),
         r.judgment && h('div', { class: 'muted small' }, r.judgment),

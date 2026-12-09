@@ -257,9 +257,17 @@
         <h2>مفاتيح API</h2>
       </div>
       <div class="warning-box">
-        <strong>⚠ تنبيه أمني:</strong> المفاتيح تُحفظ محلياً في متصفحك فقط (localStorage)،
-        وتُرسَل ضمن جسم طلب <code>/api/run</code> إلى خادمك المحلي الذي يمرّرها لمزوّد
-        النموذج بدون تخزين. لا تستخدم هذه المنصّة على جهاز عام.
+        <strong>⚠ تنبيه أمني:</strong> المفاتيح تُحفظ في متصفحك فقط — نصّاً غير مشفّر،
+        فأي إضافة متصفح تقرأ التخزين المحلي تراها. تُرسَل ضمن جسم طلب <code>/api/run</code>
+        إلى خادمك المحلي الذي يمرّرها لمزوّد النموذج بدون تخزين. لا تستخدم هذه المنصّة على جهاز عام.
+      </div>
+
+      <div class="settings-row">
+        <label class="checkbox">
+          <input type="checkbox" id="remember-keys" checked />
+          <span>تذكّر المفاتيح بعد إغلاق المتصفح (localStorage). ألغِ التحديد لحفظها لهذه
+            الجلسة فقط (sessionStorage) — تُمحى بإغلاق التبويب.</span>
+        </label>
       </div>
 
       <div class="key-section">

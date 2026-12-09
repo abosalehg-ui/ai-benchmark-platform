@@ -1174,6 +1174,7 @@ footer a:hover { text-decoration: underline; }
 .dot-correct { background: var(--success); }
 .dot-wrong { background: var(--danger); }
 .dot-error { background: var(--warning); color: #1a1200; }
+.dot-infra { background: var(--bg-elev); color: var(--warning); border: 1px dashed var(--warning); }
 .dot-cache { background: var(--accent); color: #1a1200; border-color: var(--accent-soft); }
 
 /* ============= أزرار أيقونية ============= */

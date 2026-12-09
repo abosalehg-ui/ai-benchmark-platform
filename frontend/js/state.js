@@ -37,9 +37,30 @@ export const PROVIDER_KEYS = [
   'groq', 'mistral', 'cohere', 'xai',
 ];
 
+/* أين تُحفظ الأسرار (مفاتيح المزوّدين ورمز الخادم). الافتراضي localStorage
+   (يبقى بعد إغلاق المتصفح) كما كان؛ إلغاء «تذكّر المفاتيح» ينقلها إلى
+   sessionStorage فتُمحى بإغلاق التبويب ولا تبقى نصّاً على القرص. */
+export function rememberSecrets(storage = globalThis.localStorage) {
+  return storage.getItem('remember_keys') !== 'false';
+}
+
+/** يقرأ سرّاً من أيّ المخزنين — الجلسة أولاً لأنها أحدث اختيار. */
+export function readSecret(name, local = globalThis.localStorage, session = globalThis.sessionStorage) {
+  return session.getItem(name) || local.getItem(name) || '';
+}
+
+/** يكتب سرّاً في المخزن المختار ويمحوه من الآخر، حتى لا تبقى نسخة قديمة. */
+export function writeSecret(name, value, remember,
+  local = globalThis.localStorage, session = globalThis.sessionStorage) {
+  const [keep, drop] = remember ? [local, session] : [session, local];
+  drop.removeItem(name);
+  if (value) keep.setItem(name, value);
+  else keep.removeItem(name);
+}
+
 export function getKey(provider) {
   if (provider === 'ollama') return '';
-  return localStorage.getItem('key_' + provider) || '';
+  return readSecret('key_' + provider);
 }
 
 export function ollamaUrl() {
