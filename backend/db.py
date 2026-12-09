@@ -94,16 +94,24 @@ def make_cache_key(
     system: str | None,
     temperature: float,
     max_tokens: int = 2048,
+    base_url: str | None = None,
 ) -> str:
     """مفتاح الـ cache — يشمل كل ما يغيّر الاستجابة.
 
     ``max_tokens`` جزء من المفتاح لأن الحَكَم يستدعي بـ512 بينما النموذج
     المستهدف بـ2048، وصارا يتشاركان نفس الـ cache: بلا هذا الحقل قد تُرجَّع
     استجابة مقصوصة بحدّ مختلف عن المطلوب.
+
+    ``base_url`` جزء منه لأن ``ollama/llama3`` على خادمين مختلفين نموذجان
+    مختلفان فعلاً، وكانا يتشاركان الردود المخزّنة. يُضاف فقط حين يُعطى، فتبقى
+    مفاتيح المزوّدين السحابيين المخزّنة سابقاً صالحة.
     """
+    fields = {"p": provider, "m": model, "q": prompt, "s": system or "", "t": temperature,
+              "mt": max_tokens}
+    if base_url:
+        fields["u"] = base_url.rstrip("/")
     payload = json.dumps(
-        {"p": provider, "m": model, "q": prompt, "s": system or "", "t": temperature,
-         "mt": max_tokens},
+        fields,
         ensure_ascii=False,
         sort_keys=True,
     )
@@ -148,25 +156,51 @@ def cache_clear() -> int:
 _local = threading.local()
 
 
+#: كل الاتصالات المفتوحة عبر الخيوط، لإغلاقها عند إيقاف الخادم. اتصالات خيوط
+#: ``asyncio.to_thread`` كانت تبقى مفتوحة حتى نهاية العملية (``ResourceWarning:
+#: unclosed database`` في مخرجات pytest).
+_live: set[sqlite3.Connection] = set()
+_live_lock = threading.Lock()
+
+
+def _discard(conn: sqlite3.Connection) -> None:
+    with _live_lock:
+        _live.discard(conn)
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
 @contextmanager
 def get_conn():
     """اتصال SQLite لكل خيط، يُعاد استخدامه بدل فتح/إغلاق لكل عملية.
 
     كان كل استدعاء يفتح اتصالاً جديداً؛ مع 200 مسألة × عدّة نماذج تصبح
     مئات دورات connect/commit/close أثناء البثّ، كلٌّ منها يعيد تحميل
-    الـ schema. الاتصال مرتبط بالخيط لأن كائنات sqlite3 ليست thread-safe،
-    ويُعاد فتحه تلقائياً إذا تغيّر ``DB_PATH`` (تفعله الاختبارات).
+    الـ schema. الاتصال مرتبط بالخيط (لا يُستخدم من خيطين)، ويُعاد فتحه
+    تلقائياً إذا تغيّر ``DB_PATH`` (تفعله الاختبارات) أو أُغلق عبر
+    ``close_all_connections``.
     """
     conn = getattr(_local, "conn", None)
-    if conn is not None and getattr(_local, "path", None) != DB_PATH:
-        conn.close()
-        conn = None
+    if conn is not None:
+        with _live_lock:
+            alive = conn in _live
+        if not alive:
+            conn = None
+        elif getattr(_local, "path", None) != DB_PATH:
+            _discard(conn)
+            conn = None
     if conn is None:
-        # timeout=30 يمنح مهلة أطول قبل رفع "database is locked" تحت التزامن
-        conn = sqlite3.connect(DB_PATH, timeout=30)
+        # timeout=30 يمنح مهلة أطول قبل رفع "database is locked" تحت التزامن.
+        # check_same_thread=False فقط ليتمكّن ``close_all_connections`` من
+        # إغلاقه من خيط الإيقاف؛ الاستخدام نفسه يبقى خيطاً واحداً لكل اتصال.
+        conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         _local.conn = conn
         _local.path = DB_PATH
+        with _live_lock:
+            _live.add(conn)
     try:
         yield conn
         conn.commit()
@@ -175,8 +209,23 @@ def get_conn():
         raise
 
 
+def close_all_connections() -> int:
+    """يُغلق كل اتصالات الخيوط. يُستدعى من ``lifespan`` عند الإيقاف."""
+    with _live_lock:
+        conns = list(_live)
+        _live.clear()
+    for c in conns:
+        try:
+            c.close()
+        except sqlite3.Error:
+            pass
+    return len(conns)
+
+
 def create_run(benchmark: str, n_problems: int, config: dict) -> str:
-    run_id = str(uuid.uuid4())[:8]
+    # 16 محرف hex = 64 بت. الثمانية (32 بت) تتصادم عشوائياً قرابة 65 ألف
+    # تشغيل فيفشل الإدراج بـ IntegrityError
+    run_id = uuid.uuid4().hex[:16]
     with get_conn() as conn:
         conn.execute(
             "INSERT INTO runs (id, created_at, benchmark, n_problems, status, config_json) "
