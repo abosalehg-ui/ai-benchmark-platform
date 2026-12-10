@@ -303,7 +303,12 @@ SANDBOX_BACKEND=docker uvicorn backend.main:app --port 8000
 - `--user=65534:65534` (nobody) — غير root
 - `--security-opt=no-new-privileges`
 - `--rm` + container name + `docker kill` على timeout
-- صورة افتراضية: `python:3.11-slim` (تتغير بـ `SANDBOX_DOCKER_IMAGE`)
+- صورة افتراضية: `python:3.11-slim` (تتغير بـ `SANDBOX_DOCKER_IMAGE`)، تُسحب **مرّة واحدة**
+  قبل أول مسألة خارج مهلة المسائل، ثم `--pull=never`
+- الـ backend **مثبَّت للتشغيل كله**: لو تعطّل Docker في منتصفه لا يرجع إلى subprocess،
+  بل تُسجَّل المسائل الباقية «عطل بيئة التنفيذ» (`[sandbox] …` في عمود `error`) لا إجابات خاطئة
+- عدد الحاويات المتزامنة محدود بـ `SANDBOX_MAX_PARALLEL` (افتراضياً عدد أنوية المعالج)،
+  والمخرجات تُقصّ أثناء القراءة لا بعد جمعها كاملة
 
 تبويب "المفاتيح" يعرض حالة الـ backend الحالي وما إذا كان معزولاً.
 
@@ -491,6 +496,8 @@ sequenceDiagram
 | `SANDBOX_DOCKER_MEMORY` | `256m` | حدّ الذاكرة |
 | `SANDBOX_DOCKER_CPUS` | `0.5` | حدّ المعالج |
 | `SANDBOX_DOCKER_PIDS` | `64` | حدّ العمليات |
+| `SANDBOX_MAX_PARALLEL` | عدد أنوية المعالج | أقصى عدد حاويات sandbox تعمل في وقت واحد |
+| `SANDBOX_DOCKER_PULL_TIMEOUT` | `600` | مهلة سحب صورة الـ sandbox بالثواني (مستقلّة عن مهلة المسائل) |
 | `SANDBOX_SUBPROCESS_MEMORY_MB` | `512` | حدّ ذاكرة الـ subprocess sandbox (POSIX) |
 | `SANDBOX_SUBPROCESS_CPU_SECONDS` | `15` | حدّ زمن المعالج للـ subprocess sandbox (POSIX) |
 | `SANDBOX_SUBPROCESS_FSIZE_MB` | `10` | أقصى حجم ملف يكتبه الـ subprocess sandbox (POSIX) |

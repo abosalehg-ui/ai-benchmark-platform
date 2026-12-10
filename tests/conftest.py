@@ -17,7 +17,8 @@ def temp_db(monkeypatch, tmp_path):
 
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
     db.init_db()
-    return db
+    yield db
+    db.close_all_connections()
 
 
 @pytest.fixture

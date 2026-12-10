@@ -16,6 +16,7 @@ from backend.logging_config import get_logger
 from backend.pricing import get_price
 from backend.providers import make_provider
 from backend.sandbox import backend_status
+from backend.sandbox.docker_runner import ensure_image
 
 logger = get_logger(__name__)
 
@@ -80,6 +81,9 @@ class RunRequest:
     budget_usd: float | None = None  # لو تجاوزت التشغيل يتوقف
     categories: list[str] = field(default_factory=list)  # فلتر للبنشماركات المصنّفة
     difficulties: list[str] = field(default_factory=list)  # فلتر لمستوى الصعوبة
+    #: الـ sandbox الذي تحقّق منه ``post_run`` عند الموافقة. يُثبَّت للتشغيل كله
+    #: حتى لا يختلف ما وافق عليه المستخدم عمّا يُنفَّذ فعلاً.
+    sandbox_backend: str | None = None
 
 
 @dataclass
@@ -332,7 +336,7 @@ async def _run_target(
         )
 
 
-def _build_eval_context(req: RunRequest) -> EvalContext:
+def _build_eval_context(req: RunRequest, sandbox_backend: str | None = None) -> EvalContext:
     """يبني سياق التقييم — الحَكَم صريح بدل تحوير كتالوج المزوّد."""
     judge = None
     if req.judge:
@@ -346,6 +350,7 @@ def _build_eval_context(req: RunRequest) -> EvalContext:
         judge=judge,
         enforce_safety=req.enforce_safety,
         use_cache=req.use_cache,
+        sandbox_backend=sandbox_backend,
     )
 
 
@@ -438,27 +443,41 @@ async def run_benchmark(
             )
 
     # تحذير قبل أي تنفيذ: كود النماذج سيُشغَّل على الجهاز بلا عزل حقيقي
+    sandbox_backend: str | None = None
     if benchmark.executes_code:
-        # في thread: ``backend_status`` قد يشغّل ``docker version`` بمهلة 5
-        # ثوانٍ، واستدعاؤه هنا مباشرةً كان يجمّد بثّ SSE لكل المستخدمين طوال
-        # تلك المدّة على جهاز فيه docker في الـPATH وdaemon متوقّف
-        sandbox = await asyncio.to_thread(backend_status)
-        if not sandbox["is_isolated"]:
-            logger.warning("run %s: تشغيل كود بلا عزل (%s)", run_id, sandbox["backend"])
+        if req.sandbox_backend is not None:
+            # القرار اتُّخذ عند الموافقة في ``post_run``: لا نعيد السؤال
+            # فنحصل على جواب مختلف (Docker تعطّل في الثواني بينهما)
+            sandbox_backend = req.sandbox_backend
+            docker_available = sandbox_backend == "docker"
+        else:
+            # في thread: ``backend_status`` قد يشغّل ``docker version`` بمهلة 5
+            # ثوانٍ، واستدعاؤه هنا مباشرةً كان يجمّد بثّ SSE
+            sandbox = await asyncio.to_thread(backend_status)
+            sandbox_backend = sandbox["backend"]
+            docker_available = sandbox["docker_available"]
+        if sandbox_backend != "docker":
+            logger.warning("run %s: تشغيل كود بلا عزل (%s)", run_id, sandbox_backend)
             yield ProgressEvent(
                 event="sandbox_warning",
                 run_id=run_id,
                 payload={
-                    "backend": sandbox["backend"],
-                    "docker_available": sandbox["docker_available"],
+                    "backend": sandbox_backend,
+                    "docker_available": docker_available,
                     "message": (
                         "كود النماذج سيُنفَّذ على جهازك بلا عزل حقيقي. "
                         "ثبّت Docker أو اضبط SANDBOX_BACKEND=docker قبل النشر."
                     ),
                 },
             )
+        else:
+            # السحب الأوّل للصورة خارج مهلة المسائل؛ الفشل هنا يظهر لكل مسألة
+            # كعطل بيئة (infra_error) لا كإجابة خاطئة
+            image_error = await asyncio.to_thread(ensure_image)
+            if image_error:
+                logger.warning("run %s: %s", run_id, image_error)
 
-    ctx = _build_eval_context(req)
+    ctx = _build_eval_context(req, sandbox_backend)
     budget = RunBudget(limit=req.budget_usd)
     stop_event = asyncio.Event()
     stop_reasons: list[StopReason] = []

@@ -37,7 +37,10 @@ async def complete_with_cache(
     if not use_cache:
         return await _call(), False
 
-    key = db.make_cache_key(provider.name, model, prompt, system, temperature, max_tokens)
+    key = db.make_cache_key(
+        provider.name, model, prompt, system, temperature, max_tokens,
+        base_url=getattr(provider, "base_url", None),
+    )
     cached = await asyncio.to_thread(db.cache_get, key)
     if cached:
         return ModelResponse(

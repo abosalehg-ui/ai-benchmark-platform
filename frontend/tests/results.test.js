@@ -47,3 +47,15 @@ test('groupByProblem يجمع كل النماذج تحت المسألة نفسه
 test('groupByProblem يرجع كائناً فارغاً لقائمة فارغة', () => {
   assert.deepEqual(groupByProblem([]), {});
 });
+
+import { isInfraError, resultStatus } from '../js/results.js';
+
+test('عطل بيئة التنفيذ يُعرض بشارة مختلفة عن فشل النموذج', () => {
+  const infra = { error: '[sandbox] Docker daemon down', correct: false };
+  assert.ok(isInfraError(infra.error));
+  assert.deepEqual(resultStatus(infra), { badge: 'warn', label: 'عطل بيئة التنفيذ' });
+  assert.equal(resultStatus({ error: 'HTTP 401', correct: false }).label, 'خطأ تشغيل');
+  assert.equal(resultStatus({ error: null, correct: true }).badge, 'success');
+  assert.equal(resultStatus({ error: null, correct: false }).label, 'خطأ');
+  assert.equal(isInfraError(null), false);
+});

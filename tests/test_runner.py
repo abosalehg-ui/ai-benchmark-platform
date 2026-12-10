@@ -314,7 +314,7 @@ def test_enforce_safety_reaches_the_sandbox(monkeypatch, fake_runner, temp_db):
 
     captured = []
 
-    def _spy(code, test_code="", timeout=5, enforce_safety=True):
+    def _spy(code, test_code="", timeout=5, enforce_safety=True, backend=None):
         captured.append(enforce_safety)
         from backend.sandbox.base import SandboxResult
         return SandboxResult(passed=True, backend="subprocess")
@@ -325,6 +325,49 @@ def test_enforce_safety_reaches_the_sandbox(monkeypatch, fake_runner, temp_db):
     _drain(_req(benchmark="humaneval", n_problems=1, enforce_safety=False))
     _drain(_req(benchmark="humaneval", n_problems=1, enforce_safety=True))
     assert captured == [False, True]
+
+
+def test_sandbox_backend_is_pinned_for_the_whole_run(monkeypatch, fake_runner, temp_db):
+    """الـ backend الذي وافق عليه المستخدم يصل لكل مسألة حرفياً.
+
+    كان ``run_python_code`` يعيد الاختيار لكل مسألة، فتعطّلُ Docker في منتصف
+    التشغيل يحوّل البقيّة إلى subprocess بلا عزل ولا موافقة.
+    """
+    import backend.benchmarks.humaneval as he
+    import backend.runner as runner
+    from backend.sandbox.base import SandboxResult
+
+    seen = []
+
+    def _spy(code, test_code="", timeout=5, enforce_safety=True, backend=None):
+        seen.append(backend)
+        return SandboxResult(passed=True, backend=backend or "")
+
+    monkeypatch.setattr(he, "run_python_code", _spy)
+    monkeypatch.setattr(runner, "ensure_image", lambda *a: None)
+    # لو أُعيد السؤال أثناء التشغيل لكان الجواب subprocess
+    monkeypatch.setenv("SANDBOX_BACKEND", "subprocess")
+    fake_runner()
+
+    events = _drain(_req(benchmark="humaneval", n_problems=3, sandbox_backend="docker"))
+    assert seen and set(seen) == {"docker"}
+    assert not [e for e in events if e.event == "sandbox_warning"]
+
+
+def test_sandbox_infra_error_is_recorded_as_error_not_wrong_answer(monkeypatch, fake_runner, temp_db):
+    import backend.benchmarks.humaneval as he
+    import backend.runner as runner
+    from backend.sandbox.base import SandboxResult
+
+    monkeypatch.setattr(he, "run_python_code", lambda *a, **k: SandboxResult(
+        passed=False, infra_error="Docker daemon down", backend="docker"))
+    monkeypatch.setattr(runner, "ensure_image", lambda *a: None)
+    fake_runner()
+
+    events = _drain(_req(benchmark="humaneval", n_problems=1, sandbox_backend="docker"))
+    run_id = events[0].run_id
+    details = temp_db.get_run_details(run_id)["details"]
+    assert details and details[0]["error"].startswith(he.INFRA_ERROR_PREFIX)
 
 
 # ============ فشل نموذج واحد لا يُسقط الـ run كله ============

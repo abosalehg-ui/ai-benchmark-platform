@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from backend import db
 from backend.benchmarks import (
@@ -76,6 +76,7 @@ async def lifespan(app: FastAPI):
     finally:
         # العميل المشترك يعيش بعمر العملية؛ إغلاقه هنا يمنع تسريب الاتصالات
         await close_http_client()
+        db.close_all_connections()
 
 
 app = FastAPI(title="AI Benchmark Platform", version="0.2.0", lifespan=lifespan)
@@ -120,6 +121,19 @@ class TargetBody(BaseModel):
             return validate_base_url(v, resolve=False)
         except UnsafeURLError as e:
             raise ValueError(str(e)) from e
+
+    @model_validator(mode="after")
+    def _base_url_only_for_ollama(self) -> TargetBody:
+        """المزوّدون السحابيون يستخدمون عنوانهم الثابت ويتجاهلون ``base_url``.
+
+        كان يُقبل ويُفحص بـ DNS ثم يُرمى بصمت، فيظن المستخدم أنه يختبر خادمه
+        وهو يختبر الخدمة الرسمية.
+        """
+        if self.base_url and self.provider != "ollama":
+            raise ValueError(
+                f"base_url مدعوم لمزوّد ollama فقط — {self.provider} يستخدم عنوانه الرسمي."
+            )
+        return self
 
 
 class JudgeBody(BaseModel):
@@ -303,9 +317,10 @@ async def post_run(req: RunRequestBody, request: Request):
     # تنفيذ كود يُنتجه نموذج خارجي على جهاز المستخدم بلا عزل يحتاج قراراً
     # واعياً. القائمة السوداء في مسار subprocess مُثبَت تجاوزها في
     # ``tests/test_sandbox.py::test_blacklist_is_known_to_be_bypassable``.
-    if BENCHMARKS[req.benchmark].executes_code and not req.allow_unisolated:
+    sandbox_backend: str | None = None
+    if BENCHMARKS[req.benchmark].executes_code:
         sandbox = await asyncio.to_thread(backend_status)
-        if not sandbox["is_isolated"]:
+        if not sandbox["is_isolated"] and not req.allow_unisolated:
             raise HTTPException(
                 400,
                 "هذا البنشمارك ينفّذ كوداً يكتبه النموذج، والـ sandbox الحالي "
@@ -313,6 +328,10 @@ async def post_run(req: RunRequestBody, request: Request):
                 "قراءة الملفات ولا الشبكة الصادرة. ثبّت Docker (أو اضبط "
                 "SANDBOX_BACKEND=docker)، أو أكّد الموافقة عبر allow_unisolated.",
             )
+        # الـ backend الذي وافق عليه المستخدم يُثبَّت للتشغيل كله. كان يُعاد
+        # اختياره لكل مسألة، فتعطّلُ Docker في المنتصف يحوّل البقيّة بصمت إلى
+        # subprocess بلا عزل ولا موافقة.
+        sandbox_backend = sandbox["backend"]
 
     targets = [
         ModelTarget(
@@ -342,6 +361,7 @@ async def post_run(req: RunRequestBody, request: Request):
         categories=req.categories,
         difficulties=req.difficulties,
         enforce_safety=req.enforce_safety,
+        sandbox_backend=sandbox_backend,
     )
 
     async def stream():

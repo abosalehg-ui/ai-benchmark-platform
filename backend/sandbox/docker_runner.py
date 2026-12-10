@@ -14,10 +14,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
-from backend.sandbox.base import SandboxResult
+from backend.sandbox.base import SandboxResult, run_bounded
 
 DEFAULT_IMAGE = os.getenv("SANDBOX_DOCKER_IMAGE", "python:3.11-slim")
 DEFAULT_MEMORY = os.getenv("SANDBOX_DOCKER_MEMORY", "256m")
@@ -65,6 +66,73 @@ def is_available() -> bool:
     return value
 
 
+#: مهلة سحب الصورة. منفصلة عن مهلة المسائل: السحب الأول كان يجري داخل مهلة
+#: 15 ثانية لأوّل مسألة فتنتهي بالمهلة وتُحسب إجابة خاطئة للنموذج.
+_PULL_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_DOCKER_PULL_TIMEOUT", "600"))
+_MISSING_DOCKER = "Docker غير مثبّت — استخدم SANDBOX_BACKEND=subprocess"
+
+_ready_images: set[str] = set()
+_image_lock = threading.Lock()
+
+
+def reset_image_cache() -> None:
+    """يُبطل معرفة الصور الجاهزة — للاختبارات."""
+    with _image_lock:
+        _ready_images.clear()
+
+
+def ensure_image(image: str = DEFAULT_IMAGE) -> str | None:
+    """يتأكّد أن الصورة موجودة محلياً ويسحبها مرّة واحدة إن لم تكن.
+
+    يرجع ``None`` عند النجاح أو رسالة الخطأ. القفل يمنع عدّة مسائل متزامنة
+    من سحب الصورة نفسها في وقت واحد.
+    """
+    with _image_lock:
+        if image in _ready_images:
+            return None
+        try:
+            inspect = subprocess.run(
+                ["docker", "image", "inspect", image],
+                capture_output=True, text=True, timeout=30,
+            )
+            if inspect.returncode != 0:
+                pull = subprocess.run(
+                    ["docker", "pull", image],
+                    capture_output=True, text=True, timeout=_PULL_TIMEOUT_SECONDS,
+                )
+                if pull.returncode != 0:
+                    detail = (pull.stderr or pull.stdout or "").strip()[:200]
+                    return f"تعذّر سحب صورة Docker «{image}»: {detail}"
+        except FileNotFoundError:
+            return _MISSING_DOCKER
+        except subprocess.TimeoutExpired:
+            return f"انتهت مهلة تجهيز صورة Docker «{image}»"
+        except OSError as e:
+            return f"تعذّر تجهيز صورة Docker «{image}»: {e}"
+        _ready_images.add(image)
+        return None
+
+
+_DAEMON_ERROR_MARKERS = (
+    "cannot connect to the docker daemon",
+    "failed to connect to the docker api",
+    "error response from daemon",
+    "is the docker daemon running",
+)
+
+
+def _is_daemon_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(m in low for m in _DAEMON_ERROR_MARKERS)
+
+
+def _infra_failure(message: str, *, timed_out: bool = False) -> SandboxResult:
+    return SandboxResult(
+        passed=False, error=message, infra_error=message,
+        timed_out=timed_out, backend="docker",
+    )
+
+
 def run(
     code: str,
     test_code: str = "",
@@ -72,6 +140,10 @@ def run(
     enforce_safety: bool = True,  # noqa: ARG001 -- Docker معزول، فحص الكود غير ضروري
 ) -> SandboxResult:
     full_code = f"{code}\n\n{test_code}"
+
+    image_error = ensure_image(DEFAULT_IMAGE)
+    if image_error:
+        return _infra_failure(image_error)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         script_path = os.path.join(tmpdir, "solution.py")
@@ -91,6 +163,9 @@ def run(
             "docker", "run",
             "--name", name,
             "--rm",
+            # الصورة جُهّزت في ``ensure_image``؛ أي سحب هنا كان سيجري داخل
+            # مهلة المسألة
+            "--pull=never",
             "--network=none",
             f"--memory={DEFAULT_MEMORY}",
             f"--cpus={DEFAULT_CPUS}",
@@ -112,25 +187,16 @@ def run(
         wall_timeout = timeout + 5
 
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=wall_timeout,
-            )
-            return SandboxResult(
-                passed=result.returncode == 0,
-                stdout=result.stdout[:2000],
-                stderr=result.stderr[:2000],
-                error=(
-                    None if result.returncode == 0
-                    else f"Exit code {result.returncode}"
-                ),
-                backend="docker",
-            )
+            result = run_bounded(cmd, timeout=wall_timeout)
         except subprocess.TimeoutExpired:
             # نقتل الـ container إذا لم يخرج
             subprocess.run(
                 ["docker", "kill", name],
                 capture_output=True, timeout=5,
             )
+            # المهلة هنا تشمل إقلاع الحاوية، فلا نعرف إن كان الكود هو البطيء
+            # أم الجهاز المزدحم — نسجّلها مع ذلك كمهلة كود (السلوك المتوقّع
+            # لحلقة لا تنتهي)، والـ semaphore في ``run_python_code`` يحدّ الزحام.
             return SandboxResult(
                 passed=False,
                 timed_out=True,
@@ -138,14 +204,20 @@ def run(
                 backend="docker",
             )
         except FileNotFoundError:
-            return SandboxResult(
-                passed=False,
-                error="Docker غير مثبّت — استخدم SANDBOX_BACKEND=subprocess",
-                backend="docker",
-            )
+            return _infra_failure(_MISSING_DOCKER)
         except Exception as e:
-            return SandboxResult(
-                passed=False,
-                error=f"{type(e).__name__}: {e}",
-                backend="docker",
-            )
+            return _infra_failure(f"{type(e).__name__}: {e}")
+
+        # 125: خطأ من Docker نفسه (صورة مفقودة، خيار مرفوض) لا من الكود.
+        # 126/127: تعذّر تشغيل python داخل الصورة. والـ daemon المتوقّف يخرج
+        # بـ1 في إصدارات CLI الحديثة، فنتعرّفه من رسالته.
+        if result.returncode in (125, 126, 127) or _is_daemon_error(result.stderr):
+            detail = result.stderr.strip()[:300]
+            return _infra_failure(f"فشل Docker (exit {result.returncode}): {detail}")
+        return SandboxResult(
+            passed=result.returncode == 0,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            error=None if result.returncode == 0 else f"Exit code {result.returncode}",
+            backend="docker",
+        )

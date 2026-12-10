@@ -12,6 +12,7 @@ from backend.sandbox import (
     extract_python_code,
     run_python_code,
 )
+from backend.sandbox.base import SandboxResult
 
 
 @pytest.fixture(autouse=True)
@@ -172,35 +173,54 @@ def test_enforce_safety_flag_reaches_the_checker():
 
 # ============ docker_runner: بناء الأمر ومسارات الفشل ============
 
-def test_docker_runner_builds_a_hardened_command(monkeypatch):
-    """نفحص الأمر المبنيّ فعلياً بلا daemon — كان المسار الآمن أقلّ المسارات تغطيةً."""
-    captured = {}
+@pytest.fixture
+def fake_docker(monkeypatch):
+    """يزيّف Docker بلا daemon: ``docker image inspect`` ينجح، و``docker run``
+    يمرّ عبر ``run_bounded`` المزيّف الذي يحدّده كل اختبار."""
+    from backend.sandbox.base import BoundedOutput
 
-    class _Completed:
+    docker_runner.reset_image_cache()
+    calls = {"subprocess": [], "bounded": []}
+
+    class _Ok:
         returncode = 0
-        stdout = "ok"
+        stdout = ""
         stderr = ""
 
-    def _fake_run(cmd, **kwargs):
-        captured["cmd"] = cmd
-        captured["kwargs"] = kwargs
-        return _Completed()
+    def _fake_subprocess_run(cmd, **kwargs):
+        calls["subprocess"].append(cmd)
+        return _Ok()
 
-    monkeypatch.setattr(docker_runner.subprocess, "run", _fake_run)
+    state = {"bounded": lambda cmd, **kw: BoundedOutput(0, "ok", "")}
+
+    def _fake_bounded(cmd, **kwargs):
+        calls["bounded"].append((cmd, kwargs))
+        return state["bounded"](cmd, **kwargs)
+
+    monkeypatch.setattr(docker_runner.subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setattr(docker_runner, "run_bounded", _fake_bounded)
+    calls["set"] = lambda fn: state.__setitem__("bounded", fn)
+    yield calls
+    docker_runner.reset_image_cache()
+
+
+def test_docker_runner_builds_a_hardened_command(fake_docker):
+    """نفحص الأمر المبنيّ فعلياً بلا daemon — كان المسار الآمن أقلّ المسارات تغطيةً."""
     result = docker_runner.run("print(1)", "assert True", timeout=7)
 
     assert result.passed and result.backend == "docker"
-    cmd = captured["cmd"]
+    cmd, kwargs = fake_docker["bounded"][0]
     assert cmd[:2] == ["docker", "run"]
     for flag in ("--rm", "--network=none", "--read-only", "--cap-drop=ALL",
-                 "--security-opt=no-new-privileges", "--user=65534:65534"):
+                 "--security-opt=no-new-privileges", "--user=65534:65534",
+                 "--pull=never"):
         assert flag in cmd
     assert cmd[-2:] == ["python", "solution.py"]
     # مهلة الجدار أوسع من مهلة الكود للسماح بإقلاع الحاوية
-    assert captured["kwargs"]["timeout"] == 12
+    assert kwargs["timeout"] == 12
 
 
-def test_docker_runner_makes_the_mount_readable_by_nobody(monkeypatch):
+def test_docker_runner_makes_the_mount_readable_by_nobody(fake_docker):
     """تحصين ``--user=65534`` كان يكسر الـ sandbox بصمت.
 
     ``TemporaryDirectory`` يُنشئ المجلّد بصلاحية 0700 لمالكه، والحاوية تعمل
@@ -210,21 +230,18 @@ def test_docker_runner_makes_the_mount_readable_by_nobody(monkeypatch):
     """
     import stat
 
+    from backend.sandbox.base import BoundedOutput
+
     seen = {}
 
-    class _Completed:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-    def _fake_run(cmd, **kwargs):
+    def _capture(cmd, **kwargs):
         # نلتقط الصلاحيات وقت التشغيل: المجلّد يُحذف بعد الخروج من الـ context
         mount = cmd[cmd.index("-v") + 1].split(":")[0]
         seen["dir_mode"] = stat.S_IMODE(os.stat(mount).st_mode)
         seen["file_mode"] = stat.S_IMODE(os.stat(os.path.join(mount, "solution.py")).st_mode)
-        return _Completed()
+        return BoundedOutput(0, "", "")
 
-    monkeypatch.setattr(docker_runner.subprocess, "run", _fake_run)
+    fake_docker["set"](_capture)
     docker_runner.run("print(1)", "", timeout=5)
 
     # العبور (x) والقراءة (r) للجميع: بدونهما لا يستطيع nobody الوصول للملف
@@ -235,31 +252,23 @@ def test_docker_runner_makes_the_mount_readable_by_nobody(monkeypatch):
     assert seen["file_mode"] & 0o022 == 0
 
 
-def test_docker_runner_kills_container_on_timeout(monkeypatch):
+def test_docker_runner_kills_container_on_timeout(fake_docker):
     import subprocess as sp
 
-    calls = []
+    def _timeout(cmd, **kwargs):
+        raise sp.TimeoutExpired(cmd, kwargs.get("timeout", 0))
 
-    def _fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[:2] == ["docker", "run"]:
-            raise sp.TimeoutExpired(cmd, kwargs.get("timeout", 0))
-
-        class _Ok:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-        return _Ok()
-
-    monkeypatch.setattr(docker_runner.subprocess, "run", _fake_run)
+    fake_docker["set"](_timeout)
     result = docker_runner.run("while True: pass", "", timeout=3)
 
     assert result.timed_out and not result.passed
     # الحاوية تُقتل صراحةً بدل تركها تعمل بعد انتهاء المهلة
-    assert any(c[:2] == ["docker", "kill"] for c in calls)
+    assert any(c[:2] == ["docker", "kill"] for c in fake_docker["subprocess"])
 
 
 def test_docker_runner_reports_missing_docker(monkeypatch):
+    docker_runner.reset_image_cache()
+
     def _fake_run(cmd, **kwargs):
         raise FileNotFoundError("docker")
 
@@ -267,6 +276,134 @@ def test_docker_runner_reports_missing_docker(monkeypatch):
     result = docker_runner.run("print(1)", "", timeout=5)
     assert not result.passed
     assert "Docker غير مثبّت" in result.error
+    # عطل بيئة، لا إجابة خاطئة من النموذج
+    assert result.infra_error
+
+
+# ============ تجهيز الصورة: مرّة واحدة وخارج مهلة المسائل ============
+
+def test_image_is_pulled_once_outside_problem_timeout(monkeypatch):
+    docker_runner.reset_image_cache()
+    calls = []
+
+    class _R:
+        def __init__(self, rc):
+            self.returncode, self.stdout, self.stderr = rc, "", ""
+
+    def _fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("timeout")))
+        # الصورة غير موجودة محلياً
+        return _R(1 if cmd[:3] == ["docker", "image", "inspect"] else 0)
+
+    monkeypatch.setattr(docker_runner.subprocess, "run", _fake_run)
+    assert docker_runner.ensure_image("python:3.11-slim") is None
+    assert docker_runner.ensure_image("python:3.11-slim") is None
+
+    pulls = [c for c in calls if c[0][:2] == ["docker", "pull"]]
+    assert len(pulls) == 1
+    # مهلة السحب مستقلّة وأطول بكثير من مهلة المسألة
+    assert pulls[0][1] >= 60
+    docker_runner.reset_image_cache()
+
+
+def test_failed_pull_is_an_infra_error_not_a_wrong_answer(monkeypatch):
+    docker_runner.reset_image_cache()
+
+    class _Fail:
+        returncode = 1
+        stdout = ""
+        stderr = "network unreachable"
+
+    monkeypatch.setattr(docker_runner.subprocess, "run", lambda cmd, **kw: _Fail())
+    result = docker_runner.run("print(1)", "", timeout=5)
+    assert not result.passed
+    assert result.infra_error and "تعذّر سحب" in result.infra_error
+    docker_runner.reset_image_cache()
+
+
+@pytest.mark.parametrize("rc,stderr", [
+    (125, "docker: invalid reference format"),
+    (1, "failed to connect to the docker API at unix:///var/run/docker.sock"),
+    (1, "Cannot connect to the Docker daemon. Is the docker daemon running?"),
+])
+def test_docker_daemon_failures_are_infra_errors(fake_docker, rc, stderr):
+    from backend.sandbox.base import BoundedOutput
+
+    fake_docker["set"](lambda cmd, **kw: BoundedOutput(rc, "", stderr))
+    result = docker_runner.run("print(1)", "", timeout=5)
+    assert result.infra_error
+
+
+def test_failing_model_code_is_not_an_infra_error(fake_docker):
+    from backend.sandbox.base import BoundedOutput
+
+    fake_docker["set"](lambda cmd, **kw: BoundedOutput(1, "", "AssertionError"))
+    result = docker_runner.run("print(1)", "", timeout=5)
+    assert not result.passed and result.infra_error is None
+
+
+# ============ الـ backend مثبَّت: لا رجوع صامت إلى subprocess ============
+
+def test_pinned_docker_backend_never_falls_back_to_subprocess(monkeypatch):
+    """لو تعطّل Docker في منتصف التشغيل، النتيجة عطل بيئة — لا تنفيذ بلا عزل."""
+    import backend.sandbox as sandbox
+
+    ran = []
+    monkeypatch.setattr(docker_runner, "is_available", lambda: False)
+    monkeypatch.setattr(sandbox.subprocess_runner, "run",
+                        lambda *a, **k: ran.append("subprocess"))
+    monkeypatch.setattr(sandbox.docker_runner, "run",
+                        lambda *a, **k: SandboxResult(passed=False, infra_error="daemon down",
+                                                      backend="docker"))
+    monkeypatch.setenv("SANDBOX_BACKEND", "auto")
+
+    result = run_python_code("print(1)", "", timeout=5, backend="docker")
+    assert result.backend == "docker" and result.infra_error
+    assert ran == []
+
+
+def test_docker_parallelism_is_bounded(monkeypatch):
+    """بلا حدّ كان 10 نماذج × تزامن 5 يُطلق 50 حاوية معاً."""
+    import threading
+    import time
+
+    import backend.sandbox as sandbox
+
+    sandbox.set_max_parallel(2)
+    active = {"now": 0, "peak": 0}
+    lock = threading.Lock()
+
+    def _slow(*a, **k):
+        with lock:
+            active["now"] += 1
+            active["peak"] = max(active["peak"], active["now"])
+        time.sleep(0.05)
+        with lock:
+            active["now"] -= 1
+        return SandboxResult(passed=True, backend="docker")
+
+    monkeypatch.setattr(sandbox.docker_runner, "run", _slow)
+    try:
+        threads = [threading.Thread(target=run_python_code, args=("x",),
+                                    kwargs={"backend": "docker"}) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sandbox.set_max_parallel(sandbox._env_int("SANDBOX_MAX_PARALLEL", os.cpu_count() or 4))
+    assert active["peak"] <= 2
+
+
+# ============ المخرجات محدودة في الذاكرة ============
+
+def test_unbounded_output_is_truncated_while_streaming():
+    """كود يطبع بلا توقّف كان يُجمع كاملاً في الذاكرة قبل القصّ."""
+    result = run_python_code(
+        "import sys\nfor _ in range(20000): sys.stdout.write('x' * 1000)\n", "",
+        timeout=10, enforce_safety=False, backend="subprocess",
+    )
+    assert len(result.stdout) <= 2000
 
 
 # ============ فحص توفّر Docker: عملية واحدة لا واحدة لكل مسألة ============

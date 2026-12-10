@@ -496,3 +496,37 @@ def test_local_requests_stay_frictionless(client):
 def test_export_rejects_a_malformed_run_id(client):
     r = client.get('/api/runs/x"; drop/export', params={"format": "json"})
     assert r.status_code == 404
+
+
+# ============ base_url مدعوم لـ Ollama فقط ============
+
+def test_base_url_is_rejected_for_cloud_providers(client):
+    """كان يُقبل ويُفحص ثم يُتجاهل بصمت: المستخدم يظن أنه يختبر خادمه."""
+    r = client.post("/api/run", json={
+        "benchmark": "saudi_legal",
+        "targets": [{"provider": "openai", "model": "gpt-x",
+                     "base_url": "https://my-proxy.example.com"}],
+    })
+    assert r.status_code == 422
+    assert "ollama" in r.text
+
+
+def test_pinned_backend_reaches_the_runner(client, monkeypatch):
+    """ما تحقّق منه ``post_run`` عند الموافقة هو ما يُمرَّر للمحرّك."""
+    import backend.main as main
+
+    _isolated(monkeypatch)
+    seen = {}
+
+    async def _fake_run(req, is_disconnected=None):
+        seen["backend"] = req.sandbox_backend
+        if False:
+            yield
+
+    monkeypatch.setattr(main, "run_benchmark", _fake_run)
+    r = client.post("/api/run", json={
+        "benchmark": "humaneval", "n_problems": 1,
+        "targets": [{"provider": "ollama", "model": "llama"}],
+    })
+    assert r.status_code == 200
+    assert seen["backend"] == "docker"

@@ -134,3 +134,25 @@ def test_error_column_keeps_none_when_there_is_no_error(temp_db):
     run_id = temp_db.create_run("saudi_legal", 1, {})
     temp_db.insert_result(run_id, "p", "m", "q1", correct=True)
     assert temp_db.get_run_details(run_id)["details"][0]["error"] is None
+
+
+def test_cache_key_distinguishes_ollama_servers(temp_db):
+    """``ollama/llama3`` على خادمين مختلفين كانا يتشاركان الردود المخزّنة."""
+    a = temp_db.make_cache_key("ollama", "llama3", "q", None, 0.0, base_url="http://a:11434")
+    b = temp_db.make_cache_key("ollama", "llama3", "q", None, 0.0, base_url="http://b:11434")
+    assert a != b
+    # بلا base_url يبقى المفتاح كما كان: الـ cache السحابي المخزّن سابقاً صالح
+    old = temp_db.make_cache_key("openai", "m", "q", None, 0.0)
+    assert old == temp_db.make_cache_key("openai", "m", "q", None, 0.0, base_url=None)
+
+
+def test_run_ids_are_64_bit(temp_db):
+    run_id = temp_db.create_run("mmlu", 1, {})
+    assert len(run_id) == 16 and int(run_id, 16) >= 0
+
+
+def test_close_all_connections_then_reuse(temp_db):
+    temp_db.create_run("mmlu", 1, {})
+    assert temp_db.close_all_connections() >= 1
+    # الخيط نفسه يفتح اتصالاً جديداً تلقائياً بعد الإغلاق
+    assert temp_db.create_run("mmlu", 1, {})

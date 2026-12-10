@@ -7,6 +7,10 @@ from backend.benchmarks.base import BaseBenchmark, EvalContext, Problem, Score
 from backend.providers.base import ModelResponse
 from backend.sandbox import extract_python_code, run_python_code
 
+#: بادئة تميّز أعطال بيئة التنفيذ في عمود ``error`` — تقرؤها الواجهة لتعرض
+#: شارة مختلفة عن فشل النموذج
+INFRA_ERROR_PREFIX = "[sandbox] "
+
 
 class HumanEvalBenchmark(BaseBenchmark):
     name = "humaneval"
@@ -60,9 +64,24 @@ class HumanEvalBenchmark(BaseBenchmark):
         # (subprocess/docker قد يستغرق ثوانٍ ويجمّد الخادم بالكامل لولا ذلك).
         # ``enforce_safety`` يأتي من خانة الواجهة عبر ``EvalContext`` — كان
         # يتوقّف عند ``RunRequest`` ولا يصل إلى هنا إطلاقاً.
+        # ``backend`` مثبَّت على مستوى التشغيل: لا رجوع صامت إلى subprocess
+        # لو تعطّل Docker في منتصفه
         result = await asyncio.to_thread(
             run_python_code, code, test_code, 10, ctx.enforce_safety,
+            backend=ctx.sandbox_backend,
         )
+
+        if result.infra_error:
+            # عطل في الجهاز لا في الكود: يُسجَّل خطأَ تشغيل (عمود error) مثل
+            # أخطاء المزوّد، فلا يُقرأ «فشل» على أنه ضعف في النموذج
+            return Score(
+                problem_id=problem.id,
+                correct=False,
+                raw_score=0.0,
+                model_response=response.text,
+                judgment="لم يُقيَّم: عطل في بيئة التنفيذ",
+                error=f"{INFRA_ERROR_PREFIX}{result.infra_error}",
+            )
 
         return Score(
             problem_id=problem.id,

@@ -18,7 +18,7 @@ import sys
 import tempfile
 
 from backend.logging_config import get_logger
-from backend.sandbox.base import SandboxResult, is_code_safe
+from backend.sandbox.base import SandboxResult, is_code_safe, run_bounded
 
 logger = get_logger(__name__)
 
@@ -84,21 +84,19 @@ def run(
             f.write(full_code)
 
         try:
-            result = subprocess.run(
+            result = run_bounded(
                 _build_command(script_path),
-                capture_output=True,
-                text=True,
                 timeout=timeout,
                 cwd=tmpdir,
                 env={"PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"},
-                # جلسة جديدة: يمنع الوصول لـ terminal الأب ويجعل الإشارات
-                # تصل للمجموعة كاملة بدل العملية الأولى فقط
+                # جلسة جديدة: يمنع الوصول لـ terminal الأب ويجعل القتل عند
+                # المهلة يصل للمجموعة كاملة بدل العملية الأولى فقط
                 start_new_session=_HAS_RESOURCE,
             )
             return SandboxResult(
                 passed=result.returncode == 0,
-                stdout=result.stdout[:2000],
-                stderr=result.stderr[:2000],
+                stdout=result.stdout,
+                stderr=result.stderr,
                 error=None if result.returncode == 0 else f"Exit code {result.returncode}",
                 backend="subprocess",
             )
@@ -112,6 +110,5 @@ def run(
             )
         except Exception as e:
             logger.exception("sandbox: فشل غير متوقّع في subprocess runner")
-            return SandboxResult(
-                passed=False, error=f"{type(e).__name__}: {e}", backend="subprocess"
-            )
+            msg = f"{type(e).__name__}: {e}"
+            return SandboxResult(passed=False, error=msg, infra_error=msg, backend="subprocess")

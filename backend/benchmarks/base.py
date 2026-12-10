@@ -57,6 +57,9 @@ class EvalContext:
     judge: JudgeSpec | None = None
     enforce_safety: bool = True
     use_cache: bool = True
+    #: الـ sandbox المثبَّت لهذا التشغيل كاملاً ("docker" / "subprocess").
+    #: ``None`` يترك الاختيار للـ sandbox (استدعاء منفرد خارج تشغيل).
+    sandbox_backend: str | None = None
 
 
 @lru_cache(maxsize=32)

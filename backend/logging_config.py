@@ -29,11 +29,9 @@ def redact(text: str) -> str:
     if not text:
         return text
     out = text
+    # كل نمط يبدأ بمجموعة البادئة (group 1) فنُبقيها ونستبدل ما بعدها
     for pat in _SECRET_PATTERNS:
-        if pat.groups >= 2:
-            out = pat.sub(lambda m: m.group(1) + _REDACTED, out)
-        else:
-            out = pat.sub(lambda m: m.group(1) + _REDACTED, out)
+        out = pat.sub(lambda m: m.group(1) + _REDACTED, out)
     return out
 
 
